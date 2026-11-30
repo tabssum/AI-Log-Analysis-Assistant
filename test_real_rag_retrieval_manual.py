@@ -120,17 +120,26 @@ with TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
 
     assert len(evidence.retrieved_chunks) > 0
 
-    retrieved_text = "\n".join(
-        result.text
-        for result in evidence.retrieved_chunks
-    ).lower()
+# Verify that every retrieved chunk belongs to the investigated service.
+for result in evidence.retrieved_chunks:
+    assert result.metadata["service"] == "payment-service"
 
-    assert (
-        "payment" in retrieved_text
-        or "gateway" in retrieved_text
-        or "timeout" in retrieved_text
-    )
+# Verify that unrelated service logs are not retrieved.
+retrieved_text = "\n".join(
+    result.text
+    for result in evidence.retrieved_chunks
+).lower()
 
-    print("\nReal RAG retrieval test passed!")
+assert "auth-service" not in retrieved_text
+
+assert (
+    "payment" in retrieved_text
+    or "gateway" in retrieved_text
+    or "timeout" in retrieved_text
+)
+
+print("Service filter validation passed.")
+print("All retrieved chunks belong to payment-service.")
+print("\nReal RAG retrieval test passed!")
 
 print("\nTemporary test database cleaned up.")

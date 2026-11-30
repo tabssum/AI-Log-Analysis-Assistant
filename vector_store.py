@@ -68,6 +68,7 @@ class ChromaVectorStore:
                     "error_line_numbers": ",".join(
                         str(line_number) for line_number in chunk.error_line_numbers
                     ),
+                    "service": chunk.service,
                 }
                 for chunk in chunks
             ],
@@ -81,6 +82,7 @@ class ChromaVectorStore:
         n_results: int = 5,
         source: str | None = None,
         source_id: str | None = None,
+        service: str | None = None,
     ) -> list[VectorSearchResult]:
         """Return the nearest stored chunks for a natural-language query."""
         if not query.strip():
@@ -94,9 +96,25 @@ class ChromaVectorStore:
             query,
             model_name=self.model_name,
         )
-        filters = {"source_id": source_id} if source_id is not None else None
-        if filters is None and source is not None:
-            filters = {"source": source}
+        filter_conditions = []
+
+        if source_id is not None:
+            filter_conditions.append({"source_id": source_id})
+
+        if source is not None:
+            filter_conditions.append({"source": source})
+
+        if service is not None:
+            filter_conditions.append({"service": service})
+
+        filters = None
+
+        if len(filter_conditions) == 1:
+            filters = filter_conditions[0]
+
+        elif len(filter_conditions) > 1:
+            filters = {"$and": filter_conditions}
+
         results = self.collection.query(
             query_embeddings=[query_embedding],
             n_results=n_results,

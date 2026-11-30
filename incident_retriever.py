@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from incident_correlator import Incident
+import vector_store
 
 
 class VectorStoreInterface(Protocol):
@@ -9,6 +10,7 @@ class VectorStoreInterface(Protocol):
         self,
         query: str,
         n_results: int = 5,
+        service: str | None = None,
     ):
         ...
 
@@ -94,9 +96,12 @@ def retrieve_incident_evidence(
 
     investigation_query = build_investigation_query(incident)
 
+    service = incident_data.get("service")
+
     retrieved_chunks = vector_store.search(
         query=investigation_query,
         n_results=n_results,
+        service=service,
     )
 
     return IncidentEvidence(

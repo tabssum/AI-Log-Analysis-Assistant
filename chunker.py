@@ -9,6 +9,7 @@ class LogChunk:
     chunk_index: int
     entries: tuple[ParsedLogEntry, ...]
     error_line_numbers: tuple[int, ...]
+    service: str = "unknown"
 
     @property
     def start_line_number(self) -> int:
@@ -144,6 +145,7 @@ def create_event_chunks(
                     chunk_index=len(chunks) + 1,
                     entries=chunk_entries,
                     error_line_numbers=tuple(error_lines),
+                    service=service,
                 )
             )
 
