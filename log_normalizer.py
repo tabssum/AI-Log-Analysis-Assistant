@@ -26,6 +26,7 @@ LEVEL_MAPPING = {
     "PANIC": "CRITICAL",
     "FATAL": "CRITICAL",
     "CRIT": "CRITICAL",
+    "CRITICAL": "CRITICAL",
     "ERROR": "ERROR",
     "WARN": "WARNING",
     "WARNING": "WARNING",
