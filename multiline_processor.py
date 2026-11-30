@@ -1,6 +1,35 @@
 from dataclasses import dataclass
 
 
+def is_continuation_line(line: str) -> bool:
+    """Identify common stack trace and indented continuation lines."""
+
+    stripped = line.strip()
+
+    # Indented lines are generally continuations.
+    if line[:1].isspace():
+        return True
+
+    # Common Python traceback lines.
+    if stripped.startswith("Traceback (most recent call last):"):
+        return True
+
+    if stripped.startswith("File "):
+        return True
+
+    if stripped.startswith("During handling of the above exception"):
+        return True
+
+    if stripped.startswith("The above exception was the direct cause"):
+        return True
+
+    # Common exception/error lines in stack traces.
+    if re.match(r"^[A-Za-z_][\w.]*(?:Error|Exception):", stripped):
+        return True
+
+    return False
+
+
 @dataclass(frozen=True)
 class GroupedLogEvent:
     line_number: int
@@ -55,6 +84,61 @@ def is_new_log_entry(line: str) -> bool:
 
 
 def group_log_lines(log_contents: str) -> list[GroupedLogEvent]:
+    """Group multi-line logs into logical events."""
+
+    grouped_events = []
+    current_lines = []
+    current_start_line = None
+
+    for line_number, line in enumerate(log_contents.splitlines(), start=1):
+
+        if not line.strip():
+            continue
+
+        if is_new_log_entry(line):
+
+            if current_lines:
+                grouped_events.append(
+                    GroupedLogEvent(
+                        line_number=current_start_line,
+                        raw_log="\n".join(current_lines),
+                    )
+                )
+
+            current_lines = [line]
+            current_start_line = line_number
+
+        elif is_continuation_line(line):
+
+            if current_lines:
+                current_lines.append(line)
+            else:
+                current_lines = [line]
+                current_start_line = line_number
+
+        else:
+
+            # Unrecognized, non-indented lines are treated as standalone events.
+            if current_lines:
+                grouped_events.append(
+                    GroupedLogEvent(
+                        line_number=current_start_line,
+                        raw_log="\n".join(current_lines),
+                    )
+                )
+
+            current_lines = [line]
+            current_start_line = line_number
+
+    if current_lines:
+        grouped_events.append(
+            GroupedLogEvent(
+                line_number=current_start_line,
+                raw_log="\n".join(current_lines),
+            )
+        )
+
+    return grouped_events
     """Group multi-line logs into logical events."""
 
     grouped_events = []
