@@ -7,6 +7,7 @@ from llm import DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_BASE_URL
 from langgraph.graph import StateGraph, START, END
 from incident_retriever import retrieve_incident_evidence
 from vector_store import ChromaVectorStore
+from investigation_validator import validate_investigation
 
 
 class InvestigationState(TypedDict):
@@ -18,6 +19,7 @@ class InvestigationState(TypedDict):
     confidence_level: str
     supporting_evidence: List[str]
     recommendations: List[str]
+    validation_result: Dict[str, Any]
 
 
 class InvestigationResult(BaseModel):
@@ -155,6 +157,43 @@ def analyze_incident(state: InvestigationState) -> dict:
         "recommendations": result.recommendations,
     }
 
+def validate_investigation_node(state: InvestigationState) -> dict:
+
+    # Convert retrieved evidence objects into plain text
+    evidence_text = []
+
+    for item in state["retrieved_evidence"]:
+        if isinstance(item, dict):
+            text = item.get("text", "")
+        else:
+            text = getattr(item, "text", "")
+
+        if text:
+            evidence_text.append(text)
+
+    # Prepare investigation output for validation
+    investigation = {
+        "investigation_analysis": state["investigation_analysis"],
+        "observed_facts": state["observed_facts"],
+        "root_cause": state["root_cause"],
+        "confidence_level": state["confidence_level"],
+        "supporting_evidence": state["supporting_evidence"],
+        "recommendations": state["recommendations"],
+    }
+
+    # Run deterministic validation
+    result = validate_investigation(
+        investigation=investigation,
+        evidence=evidence_text,
+    )
+
+    print("\n===== INVESTIGATION VALIDATION =====")
+    print(result)
+
+    return {
+        "validation_result": result,
+    }
+
 def retrieve_evidence(state: InvestigationState, vector_store) -> dict:
     """Retrieve relevant log evidence for the incident."""
 
@@ -171,7 +210,6 @@ def retrieve_evidence(state: InvestigationState, vector_store) -> dict:
     }
 
 def build_investigation_graph(vector_store=None):
-    """Build and compile the incident investigation graph."""
 
     if vector_store is None:
         vector_store = ChromaVectorStore()
@@ -183,11 +221,32 @@ def build_investigation_graph(vector_store=None):
         lambda state: retrieve_evidence(state, vector_store),
     )
 
-    graph.add_node("analyze_incident", analyze_incident)
+    graph.add_node(
+        "analyze_incident",
+        analyze_incident,
+    )
+
+    graph.add_node(
+        "validate_investigation",
+        validate_investigation_node,
+    )
 
     graph.add_edge(START, "retrieve_evidence")
-    graph.add_edge("retrieve_evidence", "analyze_incident")
-    graph.add_edge("analyze_incident", END)
+
+    graph.add_edge(
+        "retrieve_evidence",
+        "analyze_incident",
+    )
+
+    graph.add_edge(
+        "analyze_incident",
+        "validate_investigation",
+    )
+
+    graph.add_edge(
+        "validate_investigation",
+        END,
+    )
 
     return graph.compile()
 
