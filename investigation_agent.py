@@ -8,6 +8,12 @@ from incident_retriever import retrieve_incident_evidence
 from vector_store import ChromaVectorStore
 from investigation_validator import validate_investigation
 
+from investigation_tools import (
+    search_logs,
+    get_error_summary,
+    check_service_health,
+    get_related_incidents,
+)
 
 
 class InvestigationState(TypedDict):
@@ -20,6 +26,9 @@ class InvestigationState(TypedDict):
     supporting_evidence: List[str]
     recommendations: List[str]
     validation_result: Dict[str, Any]
+    logs: List[Any]
+    incidents: List[Any]
+    operational_tool_results: Dict[str, Any]
 
 
 class InvestigationResult(BaseModel):
@@ -64,6 +73,62 @@ class InvestigationResult(BaseModel):
             "based on the observed evidence."
         )
     )
+
+
+def run_investigation_tools(state: InvestigationState) -> dict:
+    """
+    Execute operational investigation tools using
+    normalized logs and historical incidents.
+    """
+
+    incident = state["incident"]
+
+    logs = state.get("logs", [])
+    incidents = state.get("incidents", [])
+
+    service = incident.get("service", "unknown")
+
+    # Tool 1: Search logs for the affected service
+    matching_logs = search_logs(
+        logs=logs,
+        service=service,
+        limit=50,
+    )
+
+    # Tool 2: Summarize errors and critical events
+    error_summary = get_error_summary(logs)
+
+    # Tool 3: Check affected service health
+    service_health = check_service_health(
+        logs=logs,
+        service=service,
+    )
+
+    # Tool 4: Retrieve related historical incidents
+    related_incidents = get_related_incidents(
+        incidents=incidents,
+        service=service,
+        limit=5,
+    )
+
+    print("\n===== INVESTIGATION TOOL RESULTS =====")
+    print("Matching logs:", len(matching_logs))
+    print("Error summary:", error_summary)
+    print("Service health:", service_health)
+    print("Related incidents:", len(related_incidents))
+
+    return {
+        "operational_tool_results": {
+            "matching_logs": [
+                log.to_dict() if hasattr(log, "to_dict") else log
+                for log in matching_logs
+            ],
+            "error_summary": error_summary,
+            "service_health": service_health,
+            "related_incidents": related_incidents,
+        }
+    }
+
 
 def analyze_incident(state: InvestigationState) -> dict:
     """Analyze an incident using evidence retrieved from the log vector store."""
@@ -336,10 +401,20 @@ def build_investigation_graph(vector_store=None):
         validate_investigation_node,
     )
 
+    graph.add_node(
+    "run_investigation_tools",
+    run_investigation_tools,
+    )
+
     graph.add_edge(START, "retrieve_evidence")
 
     graph.add_edge(
         "retrieve_evidence",
+        "run_investigation_tools",
+    )
+
+    graph.add_edge(
+        "run_investigation_tools",
         "analyze_incident",
     )
 
