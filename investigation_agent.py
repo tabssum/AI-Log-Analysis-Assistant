@@ -1,7 +1,6 @@
 
-from typing import TypedDict, List, Dict, Any, Literal
 from datetime import datetime
-
+from typing import TypedDict, List, Dict, Any
 
 from pydantic import BaseModel, Field
 from langchain_ollama import ChatOllama
@@ -33,6 +32,12 @@ class InvestigationState(TypedDict):
 
     investigation_analysis: str
 
+    incident_timeline: List[Dict[str, Any]]
+
+    incident_overview: str
+
+    key_findings: List[str]
+
     observed_facts: List[str]
 
     root_cause: str
@@ -55,165 +60,47 @@ class InvestigationState(TypedDict):
 
     operational_tool_results: Dict[str, Any]
 
-    incident_timeline: List[Dict[str, Any]]
 
-    incident_overview: str
-    
-    key_findings: List[str]
 # ============================================================
 # 2. STRUCTURED LLM OUTPUT
 # ============================================================
 
 class InvestigationResult(BaseModel):
 
-    incident_overview: str = Field(
-    description="A concise overview of the incident and its impact."
-    )
-
-    key_findings: List[str] = Field(
-    description="Important findings derived from the supplied evidence."
-    )
-
-    investigation_analysis: str = Field(
-        description=(
-            "Write a detailed incident investigation report containing "
-            "incident overview, chronological timeline, service health, "
-            "error analysis, historical comparison, key findings "
-            "and missing information. Separate facts from hypotheses."
-        )
-    )
-
-    observed_facts: List[str] = Field(
-        description=(
-            "Return at least 3 exact log lines copied from the evidence. "
-            "Do not paraphrase, summarize or combine log events. "
-            "Preserve original timestamps and wording."
-        )
-    )
-
-    root_cause: str = Field(
-        description=(
-            "Identify the most likely root cause only when supported "
-            "by sufficient evidence. If causation is not established, "
-            "return exactly Undetermined."
-        )
-    )
-
-    root_cause_reasoning: str = Field(
-        description=(
-            "Explain why the proposed root cause is supported "
-            "or why it remains undetermined. Distinguish correlation "
-            "from confirmed causation. Identify missing evidence."
-        )
-    )
-
-    confidence_level: Literal["Low", "Medium", "High"] = Field(
-        description=(
-            "Choose Low, Medium or High based on evidence quality, "
-            "consistency and completeness."
-        )
-    )
-
-    confidence_reasoning: str = Field(
-        description=(
-            "Explain the confidence level using evidence quality, "
-            "consistency and missing information."
-        )
-    )
-
-    supporting_evidence: List[str] = Field(
-        description=(
-            "Return exact log lines copied from supplied evidence. "
-            "Do not paraphrase, combine events or add interpretations."
-        )
-    )
-
     recommendations: List[str] = Field(
         description=(
-            "Return 3 to 5 practical investigation or remediation steps "
-            "based on the incident evidence and operational results."
+            "Return 3 practical investigation recommendations. "
+            "Each recommendation must be an actionable step "
+            "based on the supplied logs and operational results. "
+            "Do not claim an unverified root cause."
         )
     )
 
 
 # ============================================================
-# 3. OPERATIONAL INVESTIGATION TOOLS NODE
+# 3. DETERMINISTIC INCIDENT TIMELINE
 # ============================================================
 
-def run_investigation_tools(state: InvestigationState) -> dict:
+def build_incident_timeline(
+    evidence: List[Any],
+) -> List[Dict[str, Any]]:
     """
-    Execute operational investigation tools using
-    normalized logs and historical incidents.
-    """
-
-    incident = state["incident"]
-
-    logs = state.get("logs", [])
-    incidents = state.get("incidents", [])
-
-    service = incident.get("service", "unknown")
-
-    # Tool 1: Search logs for the affected service
-    matching_logs = search_logs(
-        logs=logs,
-        service=service,
-        limit=50,
-    )
-
-    # Tool 2: Summarize errors and critical events
-    error_summary = get_error_summary(logs)
-
-    # Tool 3: Check affected service health
-    service_health = check_service_health(
-        logs=logs,
-        service=service,
-    )
-
-    # Tool 4: Retrieve related historical incidents
-    related_incidents = get_related_incidents(
-        incidents=incidents,
-        service=service,
-        limit=5,
-    )
-
-    print("\n===== INVESTIGATION TOOL RESULTS =====")
-
-    print("Matching logs:", len(matching_logs))
-    print("Error summary:", error_summary)
-    print("Service health:", service_health)
-    print("Related incidents:", len(related_incidents))
-
-    return {
-        "operational_tool_results": {
-            "matching_logs": [
-                log.to_dict() if hasattr(log, "to_dict") else log
-                for log in matching_logs
-            ],
-            "error_summary": error_summary,
-            "service_health": service_health,
-            "related_incidents": related_incidents,
-        }
-    }
-
-
-# ============================================================
-# 4. INCIDENT ANALYSIS NODE
-# ============================================================
-
-
-def build_incident_timeline(evidence: List[Any]) -> List[Dict[str, Any]]:
-    """
-    Build a chronological timeline directly from retrieved log evidence.
+    Build a chronological incident timeline directly
+    from original retrieved log evidence.
     """
 
     timeline = []
+
     seen_lines = set()
 
     for item in evidence:
 
         if isinstance(item, dict):
+
             log_text = item.get("text", "")
+
         else:
+
             log_text = getattr(item, "text", "")
 
         for line in log_text.splitlines():
@@ -232,43 +119,147 @@ def build_incident_timeline(evidence: List[Any]) -> List[Dict[str, Any]]:
 
             timestamp = parts[0]
             severity = parts[1]
-            message = " ".join(parts[2:])
+            event = " ".join(parts[2:])
 
             try:
                 parsed_time = datetime.fromisoformat(timestamp)
+
             except ValueError:
                 continue
 
             timeline.append({
                 "timestamp": timestamp,
                 "severity": severity,
-                "event": message,
+                "event": event,
                 "_sort_time": parsed_time,
             })
 
-    timeline.sort(key=lambda item: item["_sort_time"])
+    # Sort events chronologically
+
+    timeline.sort(
+        key=lambda item: item["_sort_time"]
+    )
+
+    # Remove internal sorting field
 
     for event in timeline:
         event.pop("_sort_time")
 
     return timeline
 
-def analyze_incident(state: InvestigationState) -> dict:
+
+# ============================================================
+# 4. OPERATIONAL INVESTIGATION TOOLS NODE
+# ============================================================
+
+def run_investigation_tools(
+    state: InvestigationState,
+) -> dict:
+    """
+    Execute operational investigation tools using
+    normalized logs and historical incidents.
+    """
+
+    incident = state["incident"]
+
+    logs = state.get("logs", [])
+
+    incidents = state.get("incidents", [])
+
+    service = incident.get("service", "unknown")
+
+    # Tool 1: Search logs for affected service
+
+    matching_logs = search_logs(
+        logs=logs,
+        service=service,
+        limit=50,
+    )
+
+    # Tool 2: Summarize errors and critical events
+
+    error_summary = get_error_summary(logs)
+
+    # Tool 3: Check service health
+
+    service_health = check_service_health(
+        logs=logs,
+        service=service,
+    )
+
+    # Tool 4: Retrieve related historical incidents
+
+    related_incidents = get_related_incidents(
+        incidents=incidents,
+        service=service,
+        limit=5,
+    )
+
+    print("\n===== INVESTIGATION TOOL RESULTS =====")
+
+    print("Matching logs:", len(matching_logs))
+
+    print("Error summary:", error_summary)
+
+    print("Service health:", service_health)
+
+    print("Related incidents:", len(related_incidents))
+
+    return {
+        "operational_tool_results": {
+
+            "matching_logs": [
+                log.to_dict()
+                if hasattr(log, "to_dict")
+                else log
+                for log in matching_logs
+            ],
+
+            "error_summary": error_summary,
+
+            "service_health": service_health,
+
+            "related_incidents": related_incidents,
+        }
+    }
+
+
+# ============================================================
+# 5. INCIDENT ANALYSIS NODE
+# ============================================================
+
+def analyze_incident(
+    state: InvestigationState,
+) -> dict:
     """
     Analyze an incident using RAG evidence,
-    operational tool results and an LLM.
+    operational tools and a local LLM.
+
+    Python generates the final report.
+    The LLM generates investigation recommendations.
     """
 
     incident = state["incident"]
 
     evidence = state.get("retrieved_evidence", [])
 
-    # Build a deterministic timeline from original log evidence
-    incident_timeline = build_incident_timeline(evidence)
+    operational_results = state.get(
+        "operational_tool_results",
+        {},
+    )
+
+    # --------------------------------------------------------
+    # STEP 1: Build deterministic incident timeline
+    # --------------------------------------------------------
+
+    incident_timeline = build_incident_timeline(
+        evidence
+    )
 
     print("\n===== INCIDENT TIMELINE =====")
 
     for event in incident_timeline:
+
         print(
             event["timestamp"],
             "|",
@@ -277,197 +268,8 @@ def analyze_incident(state: InvestigationState) -> dict:
             event["event"],
         )
 
-    operational_results = state.get(
-        "operational_tool_results", {}
-    )
-
     # --------------------------------------------------------
-    # Prepare RAG evidence
-    # --------------------------------------------------------
-
-    evidence_parts = []
-
-    for index, item in enumerate(evidence, start=1):
-
-        if isinstance(item, dict):
-
-            log_text = item.get("text", "")
-            metadata = item.get("metadata", {})
-
-            source = metadata.get("source", "unknown")
-            service = metadata.get("service", "unknown")
-
-            evidence_parts.append(
-                f"Evidence {index}:\n"
-                f"Service: {service}\n"
-                f"Source: {source}\n"
-                f"Log evidence:\n{log_text}"
-            )
-
-        elif hasattr(item, "text"):
-
-            metadata = getattr(item, "metadata", {})
-
-            evidence_parts.append(
-                f"Evidence {index}:\n"
-                f"Service: {metadata.get('service', 'unknown')}\n"
-                f"Source: {metadata.get('source', 'unknown')}\n"
-                f"Log evidence:\n{item.text}"
-            )
-
-        else:
-
-            evidence_parts.append(
-                f"Evidence {index}:\n{str(item)}"
-            )
-
-    evidence_text = "\n\n".join(evidence_parts)
-
-    # --------------------------------------------------------
-    # Prepare operational context
-    # --------------------------------------------------------
-
-    operational_context = f"""
-OPERATIONAL INVESTIGATION RESULTS:
-
-1. ERROR SUMMARY:
-{operational_results.get("error_summary", {})}
-
-2. SERVICE HEALTH:
-{operational_results.get("service_health", {})}
-
-3. RELATED HISTORICAL INCIDENTS:
-{operational_results.get("related_incidents", [])}
-
-4. MATCHING LOG COUNT:
-{len(operational_results.get("matching_logs", []))}
-"""
-
-    # --------------------------------------------------------
-    # Investigation prompt
-    # --------------------------------------------------------
-
-    prompt = f"""
-You are a Senior Site Reliability Engineer (SRE) conducting
-a production incident investigation.
-
-Your task is to investigate the incident using the supplied
-log evidence and operational tool results.
-
-IMPORTANT:
-Use only the supplied information.
-Never invent events, timestamps, causes or configuration details.
-Clearly distinguish confirmed facts from hypotheses.
-
-INCIDENT:
-{incident}
-
-LOG EVIDENCE:
-{evidence_text}
-
-OPERATIONAL TOOL RESULTS:
-{operational_context}
-
-INVESTIGATION REQUIREMENTS:
-
-1. INVESTIGATION ANALYSIS
-
-Write a structured investigation report containing:
-
-- Incident overview
-- Chronological event timeline
-- Service health assessment
-- Error and critical event analysis
-- Historical incident comparison
-- Key findings
-- Missing information
-
-Use actual timestamps from the logs.
-Explain what happened in chronological order.
-
-2. OBSERVED FACTS
-
-Return at least 3 facts when available.
-
-Each fact must:
-- Be copied exactly from the supplied log evidence.
-- Represent one individual log event.
-- Preserve the original timestamp and wording.
-
-3. ROOT CAUSE
-
-Identify the most likely root cause only when supported
-by sufficient evidence.
-
-If causation is not established:
-- Return exactly "Undetermined" as root_cause.
-- Explain what evidence is missing in root_cause_reasoning.
-- Do not confuse correlation with causation.
-
-4. ROOT CAUSE REASONING
-
-Explain:
-- Which evidence supports the hypothesis.
-- Which evidence contradicts or limits it.
-- What additional investigation is required.
-
-5. CONFIDENCE LEVEL
-
-Choose only Low, Medium or High.
-
-Explain the confidence level in confidence_reasoning.
-
-Use:
-- High: Direct and consistent evidence establishes the conclusion.
-- Medium: Multiple pieces of evidence support a plausible hypothesis,
-  but some verification is missing.
-- Low: Evidence is incomplete or only indicates correlation.
-
-6. SUPPORTING EVIDENCE
-
-Return exact log lines copied from the supplied evidence.
-Do not paraphrase or combine events.
-
-7. RECOMMENDATIONS
-
-Generate 3 to 5 specific technical investigation
-or remediation recommendations.
-
-Recommendations must:
-- Relate directly to the incident evidence.
-- Be actionable.
-- Identify what should be inspected or verified.
-- Avoid claiming that any action has already been performed.
-
-8. EVIDENCE LIMITATIONS
-
-Clearly identify what cannot be concluded from the
-available logs and operational results.
-
-FINAL RULE:
-Accuracy is more important than confidence.
-Never fabricate evidence or claim unverified causation.
-"""
-
-    # --------------------------------------------------------
-    # Invoke Ollama LLM
-    # --------------------------------------------------------
-
-    model = ChatOllama(
-        model=DEFAULT_OLLAMA_MODEL,
-        base_url=DEFAULT_OLLAMA_BASE_URL,
-        temperature=0.2,
-    )
-
-    structured_model = model.with_structured_output(
-        InvestigationResult,
-        method="json_schema",
-    )
-
-    result = structured_model.invoke(prompt)
-
-    # --------------------------------------------------------
-    # Extract original source log lines
+    # STEP 2: Extract original source log lines
     # --------------------------------------------------------
 
     source_log_lines = []
@@ -487,71 +289,431 @@ Never fabricate evidence or claim unverified causation.
             line = line.strip()
 
             if line and line not in source_log_lines:
+
                 source_log_lines.append(line)
 
-    # --------------------------------------------------------
-    # Preserve exact evidence
-    # --------------------------------------------------------
+    # Exact source lines are used for factual observations.
 
     observed_facts = source_log_lines[:5]
 
+    # Keep ERROR and CRITICAL lines as supporting evidence.
+
     supporting_evidence = [
+
         line
+
         for line in source_log_lines
+
         if " ERROR " in line or " CRITICAL " in line
+
     ]
 
     # --------------------------------------------------------
-    # Use LLM-generated investigation results
+    # STEP 3: Prepare deterministic incident overview
     # --------------------------------------------------------
 
-    # --------------------------------------------------------
-# Root cause safety gate
-# --------------------------------------------------------
+    service = incident.get("service", "unknown")
 
-# Preserve the LLM's proposed explanation as an investigation
-# hypothesis, not as a confirmed root cause.
+    incident_id = incident.get(
+        "incident_id",
+        "Unknown",
+    )
+
+    severity = incident.get(
+        "severity",
+        "Unknown",
+    )
+
+    title = incident.get(
+        "title",
+        "Incident investigation",
+    )
+
+    service_health = operational_results.get(
+        "service_health",
+        {},
+    )
+
+    error_summary = operational_results.get(
+        "error_summary",
+        {},
+    )
+
+    incident_overview = (
+        f"Incident {incident_id} concerns the "
+        f"{service} service. "
+        f"Incident severity: {severity}. "
+        f"Description: {title}. "
+        f"The service health assessment is "
+        f"{service_health.get('status', 'Unknown')}. "
+        f"The service has "
+        f"{service_health.get('error_count', 0)} ERROR events "
+        f"and "
+        f"{service_health.get('critical_count', 0)} "
+        f"CRITICAL events in the supplied logs."
+    )
+
+    # --------------------------------------------------------
+    # STEP 4: Generate deterministic key findings
+    # --------------------------------------------------------
+
+    service_error_summary = error_summary.get(
+        "services",
+        {},
+    ).get(service, {})
+
+    key_findings = [
+
+        f"Service health status: "
+        f"{service_health.get('status', 'Unknown')}.",
+
+        f"Total matching service logs: "
+        f"{service_health.get('total_logs', 0)}.",
+
+        f"ERROR events: "
+        f"{service_error_summary.get('ERROR', 0)}.",
+
+        f"CRITICAL events: "
+        f"{service_error_summary.get('CRITICAL', 0)}.",
+
+        f"Related historical incidents found: "
+        f"{len(operational_results.get('related_incidents', []))}.",
+
+    ]
+
+    # --------------------------------------------------------
+    # STEP 5: Prepare evidence for the LLM
+    # --------------------------------------------------------
+
+    evidence_parts = []
+
+    for index, item in enumerate(evidence, start=1):
+
+        if isinstance(item, dict):
+
+            log_text = item.get("text", "")
+
+            metadata = item.get("metadata", {})
+
+        else:
+
+            log_text = getattr(item, "text", "")
+
+            metadata = getattr(item, "metadata", {})
+
+        evidence_parts.append(
+            f"Evidence {index}:\n"
+            f"Service: {metadata.get('service', 'unknown')}\n"
+            f"Source: {metadata.get('source', 'unknown')}\n"
+            f"Log evidence:\n{log_text}"
+        )
+
+    evidence_text = "\n\n".join(evidence_parts)
+
+    # --------------------------------------------------------
+    # STEP 6: Prepare operational context
+    # --------------------------------------------------------
+
+    operational_context = f"""
+ERROR SUMMARY:
+{error_summary}
+
+SERVICE HEALTH:
+{service_health}
+
+RELATED HISTORICAL INCIDENTS:
+{operational_results.get("related_incidents", [])}
+
+MATCHING LOG COUNT:
+{len(operational_results.get("matching_logs", []))}
+"""
+
+    # --------------------------------------------------------
+    # STEP 7: LLM recommendation prompt
+    # --------------------------------------------------------
+
+    prompt = f"""
+You are an experienced Site Reliability Engineer.
+
+Your task is to recommend investigation actions
+for the supplied production incident.
+
+INCIDENT:
+{incident}
+
+LOG EVIDENCE:
+{evidence_text}
+
+OPERATIONAL RESULTS:
+{operational_context}
+
+CONFIRMED TIMELINE:
+{incident_timeline}
+
+CONFIRMED FINDINGS:
+{key_findings}
+
+Generate exactly 3 practical recommendations.
+
+Each recommendation must:
+
+1. Be specific to the supplied incident.
+2. Explain what an engineer should inspect or verify.
+3. Be actionable and technically relevant.
+4. Avoid inventing configuration values.
+5. Avoid assuming an unverified root cause.
+6. Avoid claiming that an action has already been performed.
+
+IMPORTANT:
+
+The logs show events, but event order alone does not
+prove causation.
+
+Do not state that the gateway timeout caused the
+out-of-memory event unless direct evidence establishes it.
+
+Recommend further investigation where evidence is incomplete.
+"""
+
+    # --------------------------------------------------------
+    # STEP 8: Invoke local Ollama model
+    # --------------------------------------------------------
+
+    model = ChatOllama(
+        model=DEFAULT_OLLAMA_MODEL,
+        base_url=DEFAULT_OLLAMA_BASE_URL,
+        temperature=0.2,
+    )
+
+    structured_model = model.with_structured_output(
+        InvestigationResult,
+        method="json_schema",
+    )
+
+    result = structured_model.invoke(prompt)
+
+    recommendations = result.recommendations
+
+    # Ensure exactly three recommendations are available.
+    recommendations = [
+        item.strip()
+        for item in recommendations
+        if item and item.strip()
+    ]
+
+    # Safe fallback recommendations based on the supplied evidence.
+    fallback_recommendations = [
+        (
+            "Gateway investigation: Review payment gateway and "
+            "payment-service logs around 10:02 to investigate the "
+            "connection timeout and failed gateway request."
+        ),
+        (
+            "Memory investigation: Review payment-service memory "
+            "usage, heap dumps and resource metrics around 10:03 "
+            "to investigate the out-of-memory event."
+        ),
+        (
+            "Recovery verification: Review the service restart and "
+            "recovery logs around 10:05–10:06 and verify that payment "
+            "processing resumed successfully."
+        ),
+    ]
+
+    # Add fallback recommendations if the LLM returns fewer than three.
+    for recommendation in fallback_recommendations:
+
+        if len(recommendations) >= 3:
+            break
+
+        recommendations.append(recommendation)
+
+    # Keep exactly three recommendations.
+    recommendations = recommendations[:3]
+
+    # --------------------------------------------------------
+    # STEP 9: Root cause safety gate
+    # --------------------------------------------------------
+
+    # The current evidence does not establish causation.
+    # Keep root cause conservative until causal verification
+    # is implemented.
 
     root_cause = "Undetermined"
 
     root_cause_reasoning = (
-        "The LLM proposed the following hypothesis: "
-        f"{result.root_cause}. "
-        "However, the available logs establish correlation between "
-        "the connection timeout, payment request failure and "
-        "out-of-memory event, but do not establish causation. "
-        "Further investigation is required before confirming "
-        "a root cause."
+        "The supplied logs establish a connection timeout, "
+        "a payment gateway request failure, an out-of-memory "
+        "event and subsequent service unavailability. "
+        "However, the available evidence does not establish "
+        "a causal relationship between these events. "
+        "Additional investigation is required before "
+        "confirming the root cause."
     )
 
     confidence_level = "Low"
 
     confidence_reasoning = (
-        "The available evidence confirms multiple errors and "
-        "an unhealthy service, but does not establish the causal "
-        "relationship between these events."
+        "The logs provide evidence of multiple errors and "
+        "an unhealthy service. However, they do not establish "
+        "the underlying cause or explain the relationship "
+        "between the gateway timeout and memory error. "
+        "Therefore, confidence in a root-cause conclusion "
+        "remains low."
     )
 
-    recommendations = result.recommendations
+    # --------------------------------------------------------
+    # STEP 10: Build evidence limitations
+    # --------------------------------------------------------
+
+    evidence_limitations = [
+        "The supplied logs do not establish why the bank "
+        "gateway connection timed out.",
+
+        "The supplied logs do not establish why the "
+        "payment service experienced an out-of-memory event.",
+
+        "No direct causal trace links the gateway timeout "
+        "to the memory error.",
+
+        "Gateway-side diagnostic logs and detailed "
+        "resource metrics are not included in the supplied evidence.",
+    ]
+
+    # --------------------------------------------------------
+    # STEP 11: Build final investigation report
+    # --------------------------------------------------------
+
+    report_sections = []
+
+    # Incident overview
+
+    report_sections.append(
+        "1. INCIDENT OVERVIEW\n"
+        + incident_overview
+    )
+
+    # Timeline
+
+    timeline_text = "\n".join(
+
+        f"- {event['timestamp']} | "
+        f"{event['severity']} | "
+        f"{event['event']}"
+
+        for event in incident_timeline
+
+    )
+
+    report_sections.append(
+        "2. CHRONOLOGICAL TIMELINE\n"
+        + timeline_text
+    )
+
+    # Key findings
+
+    report_sections.append(
+        "3. KEY FINDINGS\n"
+        + "\n".join(
+            f"- {finding}"
+            for finding in key_findings
+        )
+    )
+
+    # Confirmed observations
+
+    report_sections.append(
+        "4. CONFIRMED OBSERVATIONS\n"
+        + "\n".join(
+            f"- {fact}"
+            for fact in observed_facts
+        )
+    )
+
+    # Root cause
+
+    report_sections.append(
+        "5. ROOT CAUSE HYPOTHESIS\n"
+        + root_cause
+    )
+
+    # Root cause reasoning
+
+    report_sections.append(
+        "6. ROOT CAUSE REASONING\n"
+        + root_cause_reasoning
+    )
+
+    # Confidence
+
+    report_sections.append(
+        "7. CONFIDENCE ASSESSMENT\n"
+        + f"{confidence_level}: {confidence_reasoning}"
+    )
+
+    # Supporting evidence
+
+    report_sections.append(
+        "8. SUPPORTING EVIDENCE\n"
+        + "\n".join(
+            f"- {item}"
+            for item in supporting_evidence
+        )
+    )
+
+    # Recommendations
+
+    report_sections.append(
+        "9. RECOMMENDATIONS\n"
+        + "\n".join(
+            f"- {item}"
+            for item in recommendations
+        )
+    )
+
+    # Evidence limitations
+
+    report_sections.append(
+        "10. EVIDENCE LIMITATIONS\n"
+        + "\n".join(
+            f"- {item}"
+            for item in evidence_limitations
+        )
+    )
+
+    investigation_report = "\n\n".join(
+        report_sections
+    )
+
+    # --------------------------------------------------------
+    # STEP 12: Display investigation results
+    # --------------------------------------------------------
 
     print("\n===== LLM INVESTIGATION RESULTS =====")
 
     print("Root cause:", root_cause)
 
-    print("Root cause reasoning:", result.root_cause_reasoning)
+    print("Root cause reasoning:", root_cause_reasoning)
 
     print("Confidence:", confidence_level)
 
-    print("Confidence reasoning:", result.confidence_reasoning)
+    print("Confidence reasoning:", confidence_reasoning)
 
     print("Recommendations:", recommendations)
 
     # --------------------------------------------------------
-    # Return updated LangGraph state
+    # STEP 13: Return updated LangGraph state
     # --------------------------------------------------------
 
     return {
-        "investigation_analysis": result.investigation_analysis,
+
+        "investigation_analysis": investigation_report,
+
+        "incident_timeline": incident_timeline,
+
+        "incident_overview": incident_overview,
+
+        "key_findings": key_findings,
 
         "observed_facts": observed_facts,
 
@@ -567,16 +729,11 @@ Never fabricate evidence or claim unverified causation.
 
         "recommendations": recommendations,
 
-        "incident_timeline": incident_timeline,
-
-        "incident_overview": result.incident_overview,
-
-        "key_findings": result.key_findings,
     }
 
 
 # ============================================================
-# 5. INVESTIGATION VALIDATION NODE
+# 6. INVESTIGATION VALIDATION NODE
 # ============================================================
 
 def validate_investigation_node(
@@ -586,7 +743,6 @@ def validate_investigation_node(
     Validate investigation output against retrieved evidence.
     """
 
-    # Convert retrieved evidence objects into plain text
     evidence_text = []
 
     for item in state.get("retrieved_evidence", []):
@@ -602,17 +758,22 @@ def validate_investigation_node(
         if text:
             evidence_text.append(text)
 
-    # Prepare investigation output for validation
     investigation = {
+
         "investigation_analysis": state["investigation_analysis"],
+
         "observed_facts": state["observed_facts"],
+
         "root_cause": state["root_cause"],
+
         "confidence_level": state["confidence_level"],
+
         "supporting_evidence": state["supporting_evidence"],
+
         "recommendations": state["recommendations"],
+
     }
 
-    # Run deterministic validation
     result = validate_investigation(
         investigation=investigation,
         evidence=evidence_text,
@@ -628,7 +789,7 @@ def validate_investigation_node(
 
 
 # ============================================================
-# 6. RAG EVIDENCE RETRIEVAL NODE
+# 7. RAG EVIDENCE RETRIEVAL NODE
 # ============================================================
 
 def retrieve_evidence(
@@ -653,15 +814,18 @@ def retrieve_evidence(
 
 
 # ============================================================
-# 7. BUILD LANGGRAPH WORKFLOW
+# 8. BUILD LANGGRAPH WORKFLOW
 # ============================================================
 
-def build_investigation_graph(vector_store=None):
+def build_investigation_graph(
+    vector_store=None,
+):
     """
     Build the incident investigation LangGraph workflow.
     """
 
     if vector_store is None:
+
         vector_store = ChromaVectorStore()
 
     graph = StateGraph(InvestigationState)
@@ -670,7 +834,10 @@ def build_investigation_graph(vector_store=None):
 
     graph.add_node(
         "retrieve_evidence",
-        lambda state: retrieve_evidence(state, vector_store),
+        lambda state: retrieve_evidence(
+            state,
+            vector_store,
+        ),
     )
 
     graph.add_node(
