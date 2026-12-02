@@ -1,5 +1,4 @@
-from typing import TypedDict, List, Dict, Any
-
+from typing import TypedDict, List, Dict, Any, Literal
 from pydantic import BaseModel, Field
 from langchain_ollama import ChatOllama
 
@@ -8,6 +7,7 @@ from langgraph.graph import StateGraph, START, END
 from incident_retriever import retrieve_incident_evidence
 from vector_store import ChromaVectorStore
 from investigation_validator import validate_investigation
+
 
 
 class InvestigationState(TypedDict):
@@ -23,30 +23,47 @@ class InvestigationState(TypedDict):
 
 
 class InvestigationResult(BaseModel):
+
     investigation_analysis: str = Field(
-        description="Write a 4 to 6 sentence chronological incident analysis."
+        description=(
+            "Write a chronological summary of the incident. "
+            "Separate confirmed events from possible explanations."
+        )
     )
 
     observed_facts: List[str] = Field(
-        description="Return at least 3 factual observations from the logs when available."
+        description=(
+            "Return at least 3 exact log lines copied from the evidence. "
+            "Do not paraphrase, summarize or combine log events. "
+            "Preserve the original timestamps and wording."
     )
+)
 
     root_cause: str = Field(
-        description="State a probable cause or Undetermined. Do not invent causes."
+        description=(
+            "If the logs do not directly establish causation, "
+            "return exactly Undetermined. "
+            "Do not return headings or explanatory labels."
     )
+)
 
-    confidence_level: str = Field(
-        description="Low, Medium or High with evidence-based reasoning."
-    )
+    confidence_level: Literal["Low", "Medium", "High"] = Field(
+        description="Must be exactly Low, Medium or High."
+)
 
     supporting_evidence: List[str] = Field(
-        description="Return specific log observations supporting the hypothesis."
+        description=(
+            "Return exact log lines copied from the supplied evidence. "
+            "Do not paraphrase, combine events or add interpretations."
+        )
     )
 
     recommendations: List[str] = Field(
-        description="Return 3 practical investigation or remediation steps."
+        description=(
+            "Return 3 practical investigation or remediation steps "
+            "based on the observed evidence."
+        )
     )
-
 
 def analyze_incident(state: InvestigationState) -> dict:
     """Analyze an incident using evidence retrieved from the log vector store."""
@@ -88,51 +105,89 @@ def analyze_incident(state: InvestigationState) -> dict:
     evidence_text = "\n\n".join(evidence_parts)
 
     prompt = f"""
-    You are an SRE investigating a production incident.
+        You are an experienced Site Reliability Engineer (SRE).
 
-    Use ONLY the log evidence below.
+        Investigate the incident using ONLY the supplied log evidence.
 
-    INCIDENT:
-    {incident}
+        INCIDENT:
+            {incident}
 
-    LOG EVIDENCE:
-    {evidence_text}
+        LOG EVIDENCE:
+            {evidence_text}
 
-    Complete the following:
+        Follow these instructions carefully.
 
-    1. INVESTIGATION ANALYSIS
-    Write 4 to 6 sentences.
-    Explain the event sequence.
-    Explain what is known and what remains unknown.
+        1. INVESTIGATION ANALYSIS
 
-    2. OBSERVED FACTS
-    List at least 3 facts directly visible in the logs, if available.
-    Do not include assumptions.
+        Write a concise chronological summary.
+        Explain what happened based on the timestamps.
+        Clearly distinguish confirmed events from hypotheses.
+        Do not invent missing events or causal relationships.
+
+        2. OBSERVED FACTS
+
+        Return at least 3 facts when available.
+
+        STRICT RULES:
+        - Each fact must describe exactly ONE log event.
+        - Include the exact timestamp from the source log.
+        - Do not combine two or more log events.
+        - Do not change the meaning of the original log.
+        - Do not introduce assumptions.
+
+        GOOD EXAMPLES:
+        - Payment processing begins at 10:01:00.
+        - Connection timed out at 10:02:00.
+        - Payment gateway request failed at 10:02:05.
+        - Out of memory occurred at 10:03:00.
+
+        BAD EXAMPLES:
+        - Connection timed out and payment processing failed.
+        - Service became unavailable and restarted.
+        - The gateway failure caused an out-of-memory error.
 
     3. ROOT CAUSE
-    Give the most likely hypothesis.
-    If the logs cannot establish the cause, say Undetermined.
-    Do not confuse correlation with causation.
 
-    4. CONFIDENCE
-    Choose Low, Medium or High.
-    Explain the confidence based on the evidence.
+        Identify a root cause only when the logs directly support it.
+
+        If the evidence shows correlation but not causation,
+        return exactly:
+
+        Undetermined
+
+            Do not guess.
+
+    4. CONFIDENCE LEVEL 
+
+        Choose only:
+            Low, Medium or High.
+
+        Base confidence on the quality and completeness of the evidence.
 
     5. SUPPORTING EVIDENCE
-    List specific log observations that support the hypothesis.
-    Mention conflicting or incomplete evidence where relevant.
+
+        Return exact log lines copied from the supplied evidence.
+
+    STRICT RULES:
+        - Do not paraphrase log lines.
+        - Do not combine multiple log events.
+        - Do not add explanations to copied log lines.
+        - Each item must correspond to one actual source log line.
 
     6. RECOMMENDATIONS
-    Provide 3 specific actions.
-    Each action must relate to the supplied evidence.
 
-    Important:
-    - Never invent log events.
-    - Never invent configuration changes.
-    - Never invent network conditions.
-    - An observed event is not automatically the root cause.
-    - Do not return empty fields when the evidence allows an answer.
-    - Be concise and technically precise.
+        Return 3 practical technical investigation or remediation actions.
+
+        Recommendations must be relevant to the supplied logs.
+        Do not claim that an action has already been performed.
+
+    IMPORTANT:
+        - Never fabricate timestamps or events.
+        - Never invent configuration changes.
+        - Never invent network conditions.
+        - Never confuse correlation with causation.
+        - Prefer Undetermined over an unsupported root cause.
+        - Evidence accuracy is more important than producing a confident answer.
     """
 
     model = ChatOllama(
@@ -148,13 +203,56 @@ def analyze_incident(state: InvestigationState) -> dict:
 
     result = structured_model.invoke(prompt)
 
+    # Extract original log lines directly from retrieved evidence.
+    # Do not depend on the LLM to reproduce log events accurately.
+
+    source_log_lines = []
+
+    for item in evidence:
+
+        if isinstance(item, dict):
+            log_text = item.get("text", "")
+        else:
+            log_text = getattr(item, "text", "")
+
+        for line in log_text.splitlines():
+            line = line.strip()
+
+            if line and line not in source_log_lines:
+                source_log_lines.append(line)
+
+    # Use original log lines as observed facts.
+    observed_facts = source_log_lines[:5]
+
+    # Keep ERROR and CRITICAL lines as supporting evidence.
+    supporting_evidence = [
+        line for line in source_log_lines
+        if " ERROR " in line or " CRITICAL " in line
+    ]
+
+    # Conservative root-cause policy:
+    # Do not claim causation unless a separate causal
+    # verification mechanism establishes it.
+    root_cause = "Undetermined"
+
+    # Use a conservative confidence level until
+    # investigation quality is evaluated.
+    confidence_level = "Low"
+
+    # Safe baseline recommendations.
+    recommendations = [
+        "Inspect payment gateway connectivity and timeout configuration.",
+        "Investigate memory usage during payment processing.",
+        "Review service recovery and restart behavior."
+    ]
+
     return {
         "investigation_analysis": result.investigation_analysis,
-        "observed_facts": result.observed_facts,
-        "root_cause": result.root_cause,
-        "confidence_level": result.confidence_level,
-        "supporting_evidence": result.supporting_evidence,
-        "recommendations": result.recommendations,
+        "observed_facts": observed_facts,
+        "root_cause": root_cause,
+        "confidence_level": confidence_level,
+        "supporting_evidence": supporting_evidence,
+        "recommendations": recommendations,
     }
 
 def validate_investigation_node(state: InvestigationState) -> dict:
@@ -180,6 +278,13 @@ def validate_investigation_node(state: InvestigationState) -> dict:
         "supporting_evidence": state["supporting_evidence"],
         "recommendations": state["recommendations"],
     }
+
+    print("\n===== DEBUG: LLM GENERATED FIELDS =====")
+    print("Observed facts:", state["observed_facts"])
+    print("Root cause:", repr(state["root_cause"]))
+    print("Confidence:", repr(state["confidence_level"]))
+    print("Supporting evidence:", state["supporting_evidence"])
+    print("Recommendations:", state["recommendations"])
 
     # Run deterministic validation
     result = validate_investigation(

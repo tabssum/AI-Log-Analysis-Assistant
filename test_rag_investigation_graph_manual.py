@@ -98,6 +98,11 @@ with TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
 
     result = graph.invoke(state)
 
+    assert result["validation_result"]["valid"] is True, (
+        f"Investigation validation failed: "
+        f"{result['validation_result']['issues']}"
+    )
+    
     print("\n===== INCIDENT INVESTIGATION =====")
     print(result["incident"])
 
