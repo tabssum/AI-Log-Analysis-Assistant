@@ -1,5 +1,7 @@
 
 from tempfile import TemporaryDirectory
+from datetime import datetime
+
 
 from log_parser import parse_log_lines
 from chunker import create_event_chunks, infer_service
@@ -229,6 +231,44 @@ with TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
     print("\nStep 6: Running agentic investigation...")
 
     result = graph.invoke(state)
+
+
+# --------------------------------------------------
+# Validate deterministic incident timeline
+# --------------------------------------------------
+
+    print("\n===== TIMELINE VALIDATION =====")
+
+    timeline = result["incident_timeline"]
+
+    # Exactly 8 payment-service events expected
+    assert len(timeline) == 8, (
+        f"Expected 8 timeline events, got {len(timeline)}"
+    )
+
+    # Verify chronological ordering
+    timestamps = [
+        datetime.fromisoformat(item["timestamp"])
+        for item in timeline
+    ]
+
+    assert timestamps == sorted(timestamps), (
+        "Timeline events are not in chronological order"
+    )
+
+    # Verify service isolation
+    for item in timeline:
+        assert "auth-service" not in item["event"].lower()
+
+    # Verify first and last events
+    assert timeline[0]["timestamp"] == "2026-11-30T10:00:00"
+
+    assert timeline[-1]["timestamp"] == "2026-11-30T10:06:00"
+
+    print("Timeline event count: PASSED")
+    print("Chronological ordering: PASSED")
+    print("Service isolation: PASSED")
+    print("First and last event checks: PASSED")
 
 
     # --------------------------------------------------
