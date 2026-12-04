@@ -1,8 +1,8 @@
-
-from typing import Any
-
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends
+from sqlalchemy.orm import Session
 from pydantic import BaseModel, Field
+from database import get_db
+from models import Incident
 
 from log_pipeline import process_log_contents
 from vector_store import ChromaVectorStore
@@ -76,11 +76,12 @@ def health_check():
 # --------------------------------------------------
 
 @app.post("/investigate")
-def investigate_incident(request: IncidentRequest):
-
+def investigate_incident(
+    request: IncidentRequest,
+    db: Session = Depends(get_db),
+):
     try:
-
-        # Convert incoming raw logs into normalized records.
+        # 1. Normalize incoming logs.
         normalized_logs = process_log_contents(
             log_contents=request.log_contents,
             source="api",
@@ -93,7 +94,7 @@ def investigate_incident(request: IncidentRequest):
                 detail="No valid log entries could be parsed.",
             )
 
-        # Build incident information.
+        # 2. Build incident information.
         incident = {
             "incident_id": request.incident_id,
             "service": request.service,
@@ -105,7 +106,7 @@ def investigate_incident(request: IncidentRequest):
             "anomalies": [],
         }
 
-        # Prepare initial LangGraph state.
+        # 3. Prepare LangGraph state.
         state = {
             "incident": incident,
             "logs": normalized_logs,
@@ -116,42 +117,136 @@ def investigate_incident(request: IncidentRequest):
             "recommendations": [],
         }
 
-        # Execute the existing investigation workflow.
+        # 4. Run the investigation.
         result = investigation_graph.invoke(state)
 
-        # Convert normalized records into JSON-compatible dictionaries.
+        validation_result = result.get("validation_result") or {}
+        recommendations = result.get("recommendations", [])
+
+        investigation_report = result.get(
+            "investigation_analysis", ""
+        )
+        root_cause = result.get("root_cause")
+        confidence_level = result.get("confidence_level")
+
+        # 5. Check whether this incident already exists.
+        db_incident = (
+            db.query(Incident)
+            .filter(Incident.incident_id == request.incident_id)
+            .first()
+        )
+
+        # 6. Insert a new record or update the existing record.
+        if db_incident is None:
+            db_incident = Incident(
+                incident_id=request.incident_id,
+                service=request.service,
+                severity=request.severity,
+                title=request.title,
+                start_time=request.start_time,
+                end_time=request.end_time,
+            )
+            db.add(db_incident)
+
+        db_incident.service = request.service
+        db_incident.severity = request.severity
+        db_incident.title = request.title
+        db_incident.start_time = request.start_time
+        db_incident.end_time = request.end_time
+        db_incident.investigation_report = investigation_report
+        db_incident.root_cause = root_cause
+        db_incident.confidence_level = confidence_level
+        db_incident.recommendations = recommendations
+        db_incident.validation_result = validation_result
+
+        # 7. Save the investigation in PostgreSQL.
+        db.commit()
+
+        # 8. Return the API response.
         observations = [
             log.to_dict()
             for log in normalized_logs
         ]
 
-        # Return investigation results.
         return {
             "incident_id": request.incident_id,
             "service": request.service,
             "status": (
                 "completed"
-                if result.get("validation_result", {}).get("valid")
+                if validation_result.get("valid")
                 else "completed_with_validation_issues"
             ),
-            "investigation_report": result.get(
-                "investigation_analysis",
-                ""
-            ),
-            "root_cause": result.get("root_cause"),
-            "confidence_level": result.get("confidence_level"),
-            "recommendations": result.get("recommendations", []),
-            "validation_result": result.get("validation_result"),
+            "investigation_report": investigation_report,
+            "root_cause": root_cause,
+            "confidence_level": confidence_level,
+            "recommendations": recommendations,
+            "validation_result": validation_result,
             "incident_timeline": result.get("incident_timeline", []),
             "normalized_log_count": len(observations),
         }
 
     except HTTPException:
+        db.rollback()
         raise
 
     except Exception as exc:
-
+        db.rollback()
         raise HTTPException(
             status_code=500,
             detail=f"Incident investigation failed: {str(exc)}",
         ) from exc
+
+@app.get("/incidents")
+def get_all_incidents(db: Session = Depends(get_db)):
+
+    incidents = (
+        db.query(Incident)
+        .order_by(Incident.created_at.desc())
+        .all()
+    )
+
+    return [
+        {
+            "incident_id": incident.incident_id,
+            "service": incident.service,
+            "severity": incident.severity,
+            "title": incident.title,
+            "root_cause": incident.root_cause,
+            "confidence_level": incident.confidence_level,
+            "created_at": incident.created_at,
+        }
+        for incident in incidents
+    ]
+
+
+@app.get("/incidents/{incident_id}")
+def get_incident_by_id(
+    incident_id: str,
+    db: Session = Depends(get_db),
+):
+    incident = (
+        db.query(Incident)
+        .filter(Incident.incident_id == incident_id)
+        .first()
+    )
+
+    if incident is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Incident {incident_id} not found",
+        )
+
+    return {
+        "incident_id": incident.incident_id,
+        "service": incident.service,
+        "severity": incident.severity,
+        "title": incident.title,
+        "start_time": incident.start_time,
+        "end_time": incident.end_time,
+        "investigation_report": incident.investigation_report,
+        "root_cause": incident.root_cause,
+        "confidence_level": incident.confidence_level,
+        "recommendations": incident.recommendations,
+        "validation_result": incident.validation_result,
+        "created_at": incident.created_at,
+    }
