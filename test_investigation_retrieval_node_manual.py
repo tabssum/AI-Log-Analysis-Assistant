@@ -3,7 +3,7 @@ from investigation_agent import retrieve_evidence
 
 class MockVectorStore:
 
-    def search(self, query, n_results=5, service=None):
+    def search(self, query, n_results=5, service=None, source_id=None):
         print("\n===== MOCK VECTOR STORE =====")
         print("Query:", query)
         print("Requested results:", n_results)

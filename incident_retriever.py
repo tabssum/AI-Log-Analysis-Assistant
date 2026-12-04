@@ -97,11 +97,13 @@ def retrieve_incident_evidence(
     investigation_query = build_investigation_query(incident)
 
     service = incident_data.get("service")
+    source_id = incident_data.get("source_id")
 
     retrieved_chunks = vector_store.search(
         query=investigation_query,
         n_results=n_results,
         service=service,
+        source_id=source_id,
     )
 
     return IncidentEvidence(

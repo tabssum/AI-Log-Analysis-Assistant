@@ -81,71 +81,84 @@ class InvestigationResult(BaseModel):
 # 3. DETERMINISTIC INCIDENT TIMELINE
 # ============================================================
 
-def build_incident_timeline(
-    evidence: List[Any],
-) -> List[Dict[str, Any]]:
-    """
-    Build a chronological incident timeline directly
-    from original retrieved log evidence.
-    """
 
+
+
+from datetime import datetime
+
+
+def build_incident_timeline(evidence, service=None):
     timeline = []
-
-    seen_lines = set()
+    seen_events = set()
 
     for item in evidence:
-
+        # Support normalized log objects
         if isinstance(item, dict):
+            log_text = item.get("raw_log") or item.get("text", "")
+            item_service = item.get("service")
 
-            log_text = item.get("text", "")
-
+            # RAG metadata may contain the service
+            metadata = item.get("metadata", {})
+            if not item_service and isinstance(metadata, dict):
+                item_service = metadata.get("service")
         else:
+            log_text = (
+                getattr(item, "raw_log", None)
+                or getattr(item, "text", "")
+            )
+            item_service = getattr(item, "service", None)
 
-            log_text = getattr(item, "text", "")
+            metadata = getattr(item, "metadata", {})
+            if not item_service and isinstance(metadata, dict):
+                item_service = metadata.get("service")
+
+        if not log_text:
+            continue
+
+        # Apply service filtering when service information is available
+        if service and item_service and item_service != service:
+            continue
 
         for line in log_text.splitlines():
-
             line = line.strip()
-
-            if not line or line in seen_lines:
+            if not line:
                 continue
 
-            seen_lines.add(line)
-
-            parts = line.split(maxsplit=3)
-
+            parts = line.split(maxsplit=2)
             if len(parts) < 3:
                 continue
 
-            timestamp = parts[0]
-            severity = parts[1]
-            event = " ".join(parts[2:])
+            timestamp_text = parts[0]
+            severity = parts[1].upper()
+            event_text = parts[2]
 
             try:
-                parsed_time = datetime.fromisoformat(timestamp)
-
+                sort_time = datetime.fromisoformat(timestamp_text)
             except ValueError:
                 continue
 
+            event_key = (timestamp_text, severity, event_text)
+            if event_key in seen_events:
+                continue
+
+            seen_events.add(event_key)
+
             timeline.append({
-                "timestamp": timestamp,
+                "timestamp": timestamp_text,
                 "severity": severity,
-                "event": event,
-                "_sort_time": parsed_time,
+                "event": event_text,
+                "_sort_time": sort_time,
             })
 
-    # Sort events chronologically
-
-    timeline.sort(
-        key=lambda item: item["_sort_time"]
-    )
-
-    # Remove internal sorting field
+    timeline.sort(key=lambda event: event["_sort_time"])
 
     for event in timeline:
         event.pop("_sort_time")
 
     return timeline
+
+
+
 
 
 # ============================================================
@@ -228,6 +241,7 @@ def run_investigation_tools(
 # 5. INCIDENT ANALYSIS NODE
 # ============================================================
 
+
 def analyze_incident(
     state: InvestigationState,
 ) -> dict:
@@ -241,7 +255,13 @@ def analyze_incident(
 
     incident = state["incident"]
 
-    evidence = state.get("retrieved_evidence", [])
+    # Original normalized logs are the primary evidence.
+    source_logs = state.get("logs", [])
+
+    # RAG evidence provides additional historical context.
+    retrieved_evidence = state.get("retrieved_evidence", [])
+
+    evidence = source_logs if source_logs else retrieved_evidence
 
     operational_results = state.get(
         "operational_tool_results",
@@ -253,13 +273,13 @@ def analyze_incident(
     # --------------------------------------------------------
 
     incident_timeline = build_incident_timeline(
-        evidence
+        evidence,
+        service=incident.get("service"),
     )
 
     print("\n===== INCIDENT TIMELINE =====")
 
     for event in incident_timeline:
-
         print(
             event["timestamp"],
             "|",
@@ -272,41 +292,67 @@ def analyze_incident(
     # STEP 2: Extract original source log lines
     # --------------------------------------------------------
 
+    
+    # --------------------------------------------------------
+    # STEP 2: Extract service-specific original source logs
+    # --------------------------------------------------------
+
+    target_service = incident.get("service")
     source_log_lines = []
 
     for item in evidence:
 
         if isinstance(item, dict):
+            log_text = (
+                item.get("raw_log")
+                or item.get("text", "")
+            )
+            item_service = item.get("service")
 
-            log_text = item.get("text", "")
+            metadata = item.get("metadata", {}) or {}
+            if not item_service:
+                item_service = metadata.get("service")
 
         else:
+            log_text = (
+                getattr(item, "raw_log", None)
+                or getattr(item, "text", "")
+            )
+            item_service = getattr(item, "service", None)
 
-            log_text = getattr(item, "text", "")
+            metadata = getattr(item, "metadata", {}) or {}
+            if not item_service:
+                item_service = metadata.get("service")
+
+        # Exclude evidence explicitly belonging to another service.
+        if (
+            target_service
+            and item_service
+            and item_service != target_service
+        ):
+            continue
 
         for line in log_text.splitlines():
-
             line = line.strip()
 
-            if line and line not in source_log_lines:
+            # Additional protection for logs with service names
+            # embedded in their message rather than metadata.
+            if target_service and target_service not in line:
+                if item_service is None:
+                    continue
 
+            if line and line not in source_log_lines:
                 source_log_lines.append(line)
 
     # Exact source lines are used for factual observations.
-
     observed_facts = source_log_lines[:5]
 
     # Keep ERROR and CRITICAL lines as supporting evidence.
-
     supporting_evidence = [
-
-        line
-
-        for line in source_log_lines
-
+        line for line in source_log_lines
         if " ERROR " in line or " CRITICAL " in line
-
     ]
+
 
     # --------------------------------------------------------
     # STEP 3: Prepare deterministic incident overview
@@ -363,7 +409,6 @@ def analyze_incident(
     ).get(service, {})
 
     key_findings = [
-
         f"Service health status: "
         f"{service_health.get('status', 'Unknown')}.",
 
@@ -378,11 +423,15 @@ def analyze_incident(
 
         f"Related historical incidents found: "
         f"{len(operational_results.get('related_incidents', []))}.",
-
     ]
 
     # --------------------------------------------------------
     # STEP 5: Prepare evidence for the LLM
+    # --------------------------------------------------------
+
+    
+    # --------------------------------------------------------
+    # STEP 5: Prepare service-specific evidence for the LLM
     # --------------------------------------------------------
 
     evidence_parts = []
@@ -390,25 +439,45 @@ def analyze_incident(
     for index, item in enumerate(evidence, start=1):
 
         if isinstance(item, dict):
-
-            log_text = item.get("text", "")
-
-            metadata = item.get("metadata", {})
-
+            log_text = (
+                item.get("raw_log")
+                or item.get("text", "")
+            )
+            metadata = item.get("metadata", {}) or {}
+            item_service = (
+                item.get("service")
+                or metadata.get("service")
+            )
         else:
+            log_text = (
+                getattr(item, "raw_log", None)
+                or getattr(item, "text", "")
+            )
+            metadata = getattr(item, "metadata", {}) or {}
+            item_service = (
+                getattr(item, "service", None)
+                or metadata.get("service")
+            )
 
-            log_text = getattr(item, "text", "")
+        if (
+            service
+            and item_service
+            and item_service != service
+        ):
+            continue
 
-            metadata = getattr(item, "metadata", {})
+        if not log_text:
+            continue
 
         evidence_parts.append(
             f"Evidence {index}:\n"
-            f"Service: {metadata.get('service', 'unknown')}\n"
+            f"Service: {item_service or service or 'unknown'}\n"
             f"Source: {metadata.get('source', 'unknown')}\n"
             f"Log evidence:\n{log_text}"
         )
 
     evidence_text = "\n\n".join(evidence_parts)
+
 
     # --------------------------------------------------------
     # STEP 6: Prepare operational context
@@ -501,7 +570,7 @@ Recommend further investigation where evidence is incomplete.
         if item and item.strip()
     ]
 
-    # Safe fallback recommendations based on the supplied evidence.
+    # Safe fallback recommendations based on supplied evidence.
     fallback_recommendations = [
         (
             "Gateway investigation: Review payment gateway and "
@@ -586,31 +655,22 @@ Recommend further investigation where evidence is incomplete.
 
     report_sections = []
 
-    # Incident overview
-
     report_sections.append(
         "1. INCIDENT OVERVIEW\n"
         + incident_overview
     )
 
-    # Timeline
-
     timeline_text = "\n".join(
-
         f"- {event['timestamp']} | "
         f"{event['severity']} | "
         f"{event['event']}"
-
         for event in incident_timeline
-
     )
 
     report_sections.append(
         "2. CHRONOLOGICAL TIMELINE\n"
         + timeline_text
     )
-
-    # Key findings
 
     report_sections.append(
         "3. KEY FINDINGS\n"
@@ -620,8 +680,6 @@ Recommend further investigation where evidence is incomplete.
         )
     )
 
-    # Confirmed observations
-
     report_sections.append(
         "4. CONFIRMED OBSERVATIONS\n"
         + "\n".join(
@@ -630,28 +688,20 @@ Recommend further investigation where evidence is incomplete.
         )
     )
 
-    # Root cause
-
     report_sections.append(
         "5. ROOT CAUSE HYPOTHESIS\n"
         + root_cause
     )
-
-    # Root cause reasoning
 
     report_sections.append(
         "6. ROOT CAUSE REASONING\n"
         + root_cause_reasoning
     )
 
-    # Confidence
-
     report_sections.append(
         "7. CONFIDENCE ASSESSMENT\n"
         + f"{confidence_level}: {confidence_reasoning}"
     )
-
-    # Supporting evidence
 
     report_sections.append(
         "8. SUPPORTING EVIDENCE\n"
@@ -661,8 +711,6 @@ Recommend further investigation where evidence is incomplete.
         )
     )
 
-    # Recommendations
-
     report_sections.append(
         "9. RECOMMENDATIONS\n"
         + "\n".join(
@@ -670,8 +718,6 @@ Recommend further investigation where evidence is incomplete.
             for item in recommendations
         )
     )
-
-    # Evidence limitations
 
     report_sections.append(
         "10. EVIDENCE LIMITATIONS\n"
@@ -681,9 +727,7 @@ Recommend further investigation where evidence is incomplete.
         )
     )
 
-    investigation_report = "\n\n".join(
-        report_sections
-    )
+    investigation_report = "\n\n".join(report_sections)
 
     # --------------------------------------------------------
     # STEP 12: Display investigation results
@@ -692,13 +736,9 @@ Recommend further investigation where evidence is incomplete.
     print("\n===== LLM INVESTIGATION RESULTS =====")
 
     print("Root cause:", root_cause)
-
     print("Root cause reasoning:", root_cause_reasoning)
-
     print("Confidence:", confidence_level)
-
     print("Confidence reasoning:", confidence_reasoning)
-
     print("Recommendations:", recommendations)
 
     # --------------------------------------------------------
@@ -706,29 +746,17 @@ Recommend further investigation where evidence is incomplete.
     # --------------------------------------------------------
 
     return {
-
         "investigation_analysis": investigation_report,
-
         "incident_timeline": incident_timeline,
-
         "incident_overview": incident_overview,
-
         "key_findings": key_findings,
-
         "observed_facts": observed_facts,
-
         "root_cause": root_cause,
-
         "root_cause_reasoning": root_cause_reasoning,
-
         "confidence_level": confidence_level,
-
         "confidence_reasoning": confidence_reasoning,
-
         "supporting_evidence": supporting_evidence,
-
         "recommendations": recommendations,
-
     }
 
 
@@ -742,8 +770,32 @@ def validate_investigation_node(
     """
     Validate investigation output against retrieved evidence.
     """
-
+    
     evidence_text = []
+
+    # 1. Original normalized logs are the primary evidence.
+
+    for item in state.get("logs", []):
+
+        if isinstance(item, dict):
+
+            text = (
+                item.get("raw_log")
+                or item.get("text", "")
+            )
+
+        else:
+
+            text = (
+                getattr(item, "raw_log", None)
+                or getattr(item, "text", "")
+            )
+
+        if text:
+            evidence_text.append(text)
+
+
+    # 2. Add retrieved RAG evidence as additional evidence.
 
     for item in state.get("retrieved_evidence", []):
 
@@ -758,6 +810,7 @@ def validate_investigation_node(
         if text:
             evidence_text.append(text)
 
+    
     investigation = {
 
         "investigation_analysis": state["investigation_analysis"],
