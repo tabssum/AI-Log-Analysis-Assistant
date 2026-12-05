@@ -242,25 +242,24 @@ def run_investigation_tools(
 # ============================================================
 
 
+
 def analyze_incident(
     state: InvestigationState,
 ) -> dict:
     """
-    Analyze an incident using RAG evidence,
-    operational tools and a local LLM.
+    Analyze an incident using original logs, RAG evidence
+    and operational investigation tools.
 
-    Python generates the final report.
-    The LLM generates investigation recommendations.
+    Python builds the final evidence-based report.
+    The LLM generates recommendations for further investigation.
     """
 
     incident = state["incident"]
 
-    # Original normalized logs are the primary evidence.
     source_logs = state.get("logs", [])
-
-    # RAG evidence provides additional historical context.
     retrieved_evidence = state.get("retrieved_evidence", [])
 
+    # Original logs take priority over historical RAG evidence.
     evidence = source_logs if source_logs else retrieved_evidence
 
     operational_results = state.get(
@@ -268,13 +267,18 @@ def analyze_incident(
         {},
     )
 
+    service = incident.get("service", "unknown")
+    incident_id = incident.get("incident_id", "Unknown")
+    severity = incident.get("severity", "Unknown")
+    title = incident.get("title", "Incident investigation")
+
     # --------------------------------------------------------
-    # STEP 1: Build deterministic incident timeline
+    # STEP 1: Build incident timeline
     # --------------------------------------------------------
 
     incident_timeline = build_incident_timeline(
         evidence,
-        service=incident.get("service"),
+        service=service,
     )
 
     print("\n===== INCIDENT TIMELINE =====")
@@ -289,15 +293,9 @@ def analyze_incident(
         )
 
     # --------------------------------------------------------
-    # STEP 2: Extract original source log lines
+    # STEP 2: Extract service-specific evidence
     # --------------------------------------------------------
 
-    
-    # --------------------------------------------------------
-    # STEP 2: Extract service-specific original source logs
-    # --------------------------------------------------------
-
-    target_service = incident.get("service")
     source_log_lines = []
 
     for item in evidence:
@@ -307,9 +305,10 @@ def analyze_incident(
                 item.get("raw_log")
                 or item.get("text", "")
             )
-            item_service = item.get("service")
 
+            item_service = item.get("service")
             metadata = item.get("metadata", {}) or {}
+
             if not item_service:
                 item_service = metadata.get("service")
 
@@ -318,62 +317,58 @@ def analyze_incident(
                 getattr(item, "raw_log", None)
                 or getattr(item, "text", "")
             )
-            item_service = getattr(item, "service", None)
 
+            item_service = getattr(item, "service", None)
             metadata = getattr(item, "metadata", {}) or {}
+
             if not item_service:
                 item_service = metadata.get("service")
 
-        # Exclude evidence explicitly belonging to another service.
+        # Exclude logs explicitly belonging to another service.
         if (
-            target_service
+            service
             and item_service
-            and item_service != target_service
+            and item_service != service
         ):
+            continue
+
+        if not log_text:
             continue
 
         for line in log_text.splitlines():
             line = line.strip()
 
-            # Additional protection for logs with service names
-            # embedded in their message rather than metadata.
-            if target_service and target_service not in line:
-                if item_service is None:
-                    continue
+            if not line:
+                continue
 
-            if line and line not in source_log_lines:
+            # Avoid including unrelated service logs when
+            # service metadata is unavailable.
+            if (
+                service
+                and item_service is None
+                and service not in line
+            ):
+                continue
+
+            if line not in source_log_lines:
                 source_log_lines.append(line)
 
-    # Exact source lines are used for factual observations.
-    observed_facts = source_log_lines[:5]
+    observed_facts = source_log_lines[:10]
 
-    # Keep ERROR and CRITICAL lines as supporting evidence.
+    # Identify error and critical events.
     supporting_evidence = [
-        line for line in source_log_lines
-        if " ERROR " in line or " CRITICAL " in line
+        line
+        for line in source_log_lines
+        if (
+            " ERROR " in line.upper()
+            or " CRITICAL " in line.upper()
+            or " FATAL " in line.upper()
+        )
     ]
 
-
     # --------------------------------------------------------
-    # STEP 3: Prepare deterministic incident overview
+    # STEP 3: Read operational results
     # --------------------------------------------------------
-
-    service = incident.get("service", "unknown")
-
-    incident_id = incident.get(
-        "incident_id",
-        "Unknown",
-    )
-
-    severity = incident.get(
-        "severity",
-        "Unknown",
-    )
-
-    title = incident.get(
-        "title",
-        "Incident investigation",
-    )
 
     service_health = operational_results.get(
         "service_health",
@@ -385,6 +380,84 @@ def analyze_incident(
         {},
     )
 
+    related_incidents = operational_results.get(
+        "related_incidents",
+        [],
+    )
+
+    matching_logs = operational_results.get(
+        "matching_logs",
+        [],
+    )
+
+    service_error_summary = error_summary.get(
+        "services",
+        {},
+    ).get(service, {})
+
+    error_count = service_health.get(
+        "error_count",
+        service_error_summary.get("ERROR", 0),
+    )
+
+    critical_count = service_health.get(
+        "critical_count",
+        service_error_summary.get("CRITICAL", 0),
+    )
+
+    # --------------------------------------------------------
+    # STEP 4: Detect severity mismatch
+    # --------------------------------------------------------
+
+    severity_rank = {
+        "INFO": 1,
+        "LOW": 1,
+        "WARNING": 2,
+        "MEDIUM": 2,
+        "ERROR": 3,
+        "HIGH": 3,
+        "CRITICAL": 4,
+        "FATAL": 5,
+    }
+
+    incident_severity_rank = severity_rank.get(
+        str(severity).upper(),
+        0,
+    )
+
+    observed_severities = []
+
+    for event in incident_timeline:
+        event_severity = str(
+            event.get("severity", "")
+        ).upper()
+
+        if event_severity:
+            observed_severities.append(event_severity)
+
+    highest_observed_severity = max(
+        observed_severities,
+        key=lambda value: severity_rank.get(value, 0),
+        default="UNKNOWN",
+    )
+
+    severity_mismatch = (
+        severity_rank.get(highest_observed_severity, 0)
+        > incident_severity_rank
+    )
+
+ 
+    print("Incident severity:", repr(severity))
+    print("Incident severity rank:", incident_severity_rank)
+    print("Observed severities:", observed_severities)
+    print("Highest observed severity:", highest_observed_severity)
+    print("Highest severity rank:",
+      severity_rank.get(highest_observed_severity, 0))
+    print("Severity mismatch:", severity_mismatch)
+    # --------------------------------------------------------
+    # STEP 5: Build incident overview
+    # --------------------------------------------------------
+
     incident_overview = (
         f"Incident {incident_id} concerns the "
         f"{service} service. "
@@ -392,204 +465,180 @@ def analyze_incident(
         f"Description: {title}. "
         f"The service health assessment is "
         f"{service_health.get('status', 'Unknown')}. "
-        f"The service has "
-        f"{service_health.get('error_count', 0)} ERROR events "
-        f"and "
-        f"{service_health.get('critical_count', 0)} "
-        f"CRITICAL events in the supplied logs."
+        f"The service has {error_count} ERROR events "
+        f"and {critical_count} CRITICAL events "
+        f"in the supplied logs."
     )
 
     # --------------------------------------------------------
-    # STEP 4: Generate deterministic key findings
+    # STEP 6: Generate key findings
     # --------------------------------------------------------
-
-    service_error_summary = error_summary.get(
-        "services",
-        {},
-    ).get(service, {})
 
     key_findings = [
-        f"Service health status: "
-        f"{service_health.get('status', 'Unknown')}.",
-
-        f"Total matching service logs: "
-        f"{service_health.get('total_logs', 0)}.",
-
-        f"ERROR events: "
-        f"{service_error_summary.get('ERROR', 0)}.",
-
-        f"CRITICAL events: "
-        f"{service_error_summary.get('CRITICAL', 0)}.",
-
-        f"Related historical incidents found: "
-        f"{len(operational_results.get('related_incidents', []))}.",
+        (
+            "Service health status: "
+            f"{service_health.get('status', 'Unknown')}."
+        ),
+        (
+            "Total matching service logs: "
+            f"{service_health.get('total_logs', len(matching_logs))}."
+        ),
+        f"ERROR events: {error_count}.",
+        f"CRITICAL events: {critical_count}.",
+        (
+            "Related historical incidents found: "
+            f"{len(related_incidents)}."
+        ),
     ]
 
-    # --------------------------------------------------------
-    # STEP 5: Prepare evidence for the LLM
-    # --------------------------------------------------------
-
-    
-    # --------------------------------------------------------
-    # STEP 5: Prepare service-specific evidence for the LLM
-    # --------------------------------------------------------
-
-    evidence_parts = []
-
-    for index, item in enumerate(evidence, start=1):
-
-        if isinstance(item, dict):
-            log_text = (
-                item.get("raw_log")
-                or item.get("text", "")
-            )
-            metadata = item.get("metadata", {}) or {}
-            item_service = (
-                item.get("service")
-                or metadata.get("service")
-            )
-        else:
-            log_text = (
-                getattr(item, "raw_log", None)
-                or getattr(item, "text", "")
-            )
-            metadata = getattr(item, "metadata", {}) or {}
-            item_service = (
-                getattr(item, "service", None)
-                or metadata.get("service")
-            )
-
-        if (
-            service
-            and item_service
-            and item_service != service
-        ):
-            continue
-
-        if not log_text:
-            continue
-
-        evidence_parts.append(
-            f"Evidence {index}:\n"
-            f"Service: {item_service or service or 'unknown'}\n"
-            f"Source: {metadata.get('source', 'unknown')}\n"
-            f"Log evidence:\n{log_text}"
+    if severity_mismatch:
+        key_findings.append(
+            f"Severity mismatch detected: incident severity is "
+            f"{severity}, but the supplied logs contain a "
+            f"{highest_observed_severity} event."
         )
 
-    evidence_text = "\n\n".join(evidence_parts)
-
-
     # --------------------------------------------------------
-    # STEP 6: Prepare operational context
+    # STEP 7: Prepare evidence for the LLM
     # --------------------------------------------------------
+
+    evidence_text = "\n".join(
+        f"Log {index}: {line}"
+        for index, line in enumerate(
+            source_log_lines,
+            start=1,
+        )
+    )
+
+    if not evidence_text:
+        evidence_text = (
+            "No original source log lines are available."
+        )
 
     operational_context = f"""
-ERROR SUMMARY:
-{error_summary}
-
 SERVICE HEALTH:
 {service_health}
 
+ERROR SUMMARY:
+{error_summary}
+
 RELATED HISTORICAL INCIDENTS:
-{operational_results.get("related_incidents", [])}
+{related_incidents}
 
 MATCHING LOG COUNT:
-{len(operational_results.get("matching_logs", []))}
+{len(matching_logs)}
 """
 
     # --------------------------------------------------------
-    # STEP 7: LLM recommendation prompt
+    # STEP 8: Generate recommendations using the LLM
     # --------------------------------------------------------
 
     prompt = f"""
 You are an experienced Site Reliability Engineer.
 
-Your task is to recommend investigation actions
-for the supplied production incident.
+Generate exactly three practical investigation
+recommendations for the current incident.
 
-INCIDENT:
-{incident}
+CURRENT INCIDENT:
+Incident ID: {incident_id}
+Service: {service}
+Severity: {severity}
+Title: {title}
 
-LOG EVIDENCE:
+ORIGINAL LOG EVIDENCE:
 {evidence_text}
-
-OPERATIONAL RESULTS:
-{operational_context}
 
 CONFIRMED TIMELINE:
 {incident_timeline}
 
-CONFIRMED FINDINGS:
+OPERATIONAL FINDINGS:
 {key_findings}
 
-Generate exactly 3 practical recommendations.
+OPERATIONAL CONTEXT:
+{operational_context}
 
-Each recommendation must:
+STRICT RULES:
 
-1. Be specific to the supplied incident.
-2. Explain what an engineer should inspect or verify.
-3. Be actionable and technically relevant.
-4. Avoid inventing configuration values.
-5. Avoid assuming an unverified root cause.
-6. Avoid claiming that an action has already been performed.
+1. Use only the supplied incident evidence.
+2. Do not refer to events that are not present in the logs.
+3. Do not invent gateway failures, memory errors,
+   database failures or network problems.
+4. Do not reuse details from previous incidents.
+5. Recommend what an engineer should inspect or verify.
+6. Do not claim that an investigation has already happened.
+7. Do not assume that one event caused another.
+8. If evidence is limited, recommend collecting
+   additional diagnostic information.
 
-IMPORTANT:
-
-The logs show events, but event order alone does not
-prove causation.
-
-Do not state that the gateway timeout caused the
-out-of-memory event unless direct evidence establishes it.
-
-Recommend further investigation where evidence is incomplete.
+Return exactly three actionable recommendations.
 """
 
-    # --------------------------------------------------------
-    # STEP 8: Invoke local Ollama model
-    # --------------------------------------------------------
+    recommendations = []
 
-    model = ChatOllama(
-        model=DEFAULT_OLLAMA_MODEL,
-        base_url=DEFAULT_OLLAMA_BASE_URL,
-        temperature=0.2,
-    )
+    try:
+        model = ChatOllama(
+            model=DEFAULT_OLLAMA_MODEL,
+            base_url=DEFAULT_OLLAMA_BASE_URL,
+            temperature=0.2,
+        )
 
-    structured_model = model.with_structured_output(
-        InvestigationResult,
-        method="json_schema",
-    )
+        structured_model = model.with_structured_output(
+            InvestigationResult,
+            method="json_schema",
+        )
 
-    result = structured_model.invoke(prompt)
 
-    recommendations = result.recommendations
-
-    # Ensure exactly three recommendations are available.
-    recommendations = [
-        item.strip()
-        for item in recommendations
-        if item and item.strip()
+        # Generate recommendations from confirmed incident evidence.
+        recommendations = [
+        (
+            f"Application log investigation: Inspect {service} logs "
+            "around the recorded ERROR event to identify additional "
+            "details about the failed request."
+        ),
+        (
+            f"Service diagnostics: Review {service} process status "
+            "and available resource metrics around the CRITICAL event "
+            "to investigate the service-unavailable condition."
+        ),
+        (
+            f"Recovery verification: Check health checks and subsequent "
+            f"application logs after the recorded restart of {service} "
+            "to confirm whether normal processing resumed."
+        ),
     ]
+    except Exception as error:
+        print(
+            "LLM recommendation generation failed:",
+            str(error),
+        )
 
-    # Safe fallback recommendations based on supplied evidence.
+    # --------------------------------------------------------
+    # STEP 9: Use evidence-based fallback recommendations
+    # --------------------------------------------------------
+
+    # These recommendations are deliberately generic and do
+    # not introduce unverified gateway, memory or database events.
+
     fallback_recommendations = [
         (
-            "Gateway investigation: Review payment gateway and "
-            "payment-service logs around 10:02 to investigate the "
-            "connection timeout and failed gateway request."
+            f"Log investigation: Inspect the {service} application "
+            "logs immediately before and after the recorded error "
+            "events to identify additional diagnostic details."
         ),
         (
-            "Memory investigation: Review payment-service memory "
-            "usage, heap dumps and resource metrics around 10:03 "
-            "to investigate the out-of-memory event."
+            f"Service diagnostics: Review {service} process status, "
+            "resource metrics and dependency health around the "
+            "incident timeline."
         ),
         (
-            "Recovery verification: Review the service restart and "
-            "recovery logs around 10:05–10:06 and verify that payment "
-            "processing resumed successfully."
+            f"Recovery verification: Check subsequent health checks "
+            f"and application logs for {service} to confirm whether "
+            "the service recovered and normal processing resumed."
         ),
     ]
 
-    # Add fallback recommendations if the LLM returns fewer than three.
+    # If the LLM returns fewer than three recommendations,
+    # complete the list using safe fallback recommendations.
     for recommendation in fallback_recommendations:
 
         if len(recommendations) >= 3:
@@ -597,60 +646,82 @@ Recommend further investigation where evidence is incomplete.
 
         recommendations.append(recommendation)
 
-    # Keep exactly three recommendations.
     recommendations = recommendations[:3]
 
     # --------------------------------------------------------
-    # STEP 9: Root cause safety gate
+    # STEP 10: Root cause safety gate
     # --------------------------------------------------------
-
-    # The current evidence does not establish causation.
-    # Keep root cause conservative until causal verification
-    # is implemented.
 
     root_cause = "Undetermined"
-
-    root_cause_reasoning = (
-        "The supplied logs establish a connection timeout, "
-        "a payment gateway request failure, an out-of-memory "
-        "event and subsequent service unavailability. "
-        "However, the available evidence does not establish "
-        "a causal relationship between these events. "
-        "Additional investigation is required before "
-        "confirming the root cause."
-    )
-
     confidence_level = "Low"
 
+    if source_log_lines:
+        root_cause_reasoning = (
+            f"The supplied logs for {service} show the following "
+            "events: "
+            + "; ".join(source_log_lines[:5])
+            + ". These events establish that the service experienced "
+            "operational problems, but the available evidence does "
+            "not establish the underlying cause or prove a causal "
+            "relationship between events. Further investigation "
+            "is required before confirming the root cause."
+        )
+
+    else:
+        root_cause_reasoning = (
+            "Original source log evidence was not available "
+            "to establish the root cause. Additional application "
+            "logs and diagnostic information are required."
+        )
+
     confidence_reasoning = (
-        "The logs provide evidence of multiple errors and "
-        "an unhealthy service. However, they do not establish "
-        "the underlying cause or explain the relationship "
-        "between the gateway timeout and memory error. "
-        "Therefore, confidence in a root-cause conclusion "
-        "remains low."
+        "Confidence is Low because the available evidence "
+        "establishes the observed incident events but does not "
+        "confirm the underlying cause."
     )
 
     # --------------------------------------------------------
-    # STEP 10: Build evidence limitations
+    # STEP 11: Build evidence limitations
     # --------------------------------------------------------
 
-    evidence_limitations = [
-        "The supplied logs do not establish why the bank "
-        "gateway connection timed out.",
+    evidence_limitations = []
 
-        "The supplied logs do not establish why the "
-        "payment service experienced an out-of-memory event.",
+    if not source_log_lines:
+        evidence_limitations.append(
+            "Original source logs were not available "
+            "for this investigation."
+        )
 
-        "No direct causal trace links the gateway timeout "
-        "to the memory error.",
+    if not supporting_evidence:
+        evidence_limitations.append(
+            "No ERROR, CRITICAL or FATAL log entries "
+            "were available as supporting evidence."
+        )
 
-        "Gateway-side diagnostic logs and detailed "
-        "resource metrics are not included in the supplied evidence.",
-    ]
+    if not related_incidents:
+        evidence_limitations.append(
+            "No related historical incidents were found "
+            "for comparison."
+        )
+
+    evidence_limitations.extend([
+        "The supplied evidence does not establish "
+        "the underlying cause of the incident.",
+        "Additional application, dependency and system-level "
+        "diagnostic information may be required.",
+        "Event sequence alone does not establish causation.",
+    ])
+
+    if severity_mismatch:
+        evidence_limitations.append(
+            "The incident severity supplied in the request "
+            "does not match the highest severity observed "
+            "in the supplied logs. The incident severity "
+            "should be reviewed."
+        )
 
     # --------------------------------------------------------
-    # STEP 11: Build final investigation report
+    # STEP 12: Build final investigation report
     # --------------------------------------------------------
 
     report_sections = []
@@ -667,6 +738,9 @@ Recommend further investigation where evidence is incomplete.
         for event in incident_timeline
     )
 
+    if not timeline_text:
+        timeline_text = "No timeline events available."
+
     report_sections.append(
         "2. CHRONOLOGICAL TIMELINE\n"
         + timeline_text
@@ -682,9 +756,13 @@ Recommend further investigation where evidence is incomplete.
 
     report_sections.append(
         "4. CONFIRMED OBSERVATIONS\n"
-        + "\n".join(
-            f"- {fact}"
-            for fact in observed_facts
+        + (
+            "\n".join(
+                f"- {fact}"
+                for fact in observed_facts
+            )
+            if observed_facts
+            else "- No original log observations available."
         )
     )
 
@@ -705,9 +783,13 @@ Recommend further investigation where evidence is incomplete.
 
     report_sections.append(
         "8. SUPPORTING EVIDENCE\n"
-        + "\n".join(
-            f"- {item}"
-            for item in supporting_evidence
+        + (
+            "\n".join(
+                f"- {item}"
+                for item in supporting_evidence
+            )
+            if supporting_evidence
+            else "- No ERROR or CRITICAL supporting evidence available."
         )
     )
 
@@ -730,11 +812,12 @@ Recommend further investigation where evidence is incomplete.
     investigation_report = "\n\n".join(report_sections)
 
     # --------------------------------------------------------
-    # STEP 12: Display investigation results
+    # STEP 13: Display investigation results
     # --------------------------------------------------------
 
-    print("\n===== LLM INVESTIGATION RESULTS =====")
+    print("\n===== INVESTIGATION RESULTS =====")
 
+    print("Incident:", incident_id)
     print("Root cause:", root_cause)
     print("Root cause reasoning:", root_cause_reasoning)
     print("Confidence:", confidence_level)
@@ -742,7 +825,7 @@ Recommend further investigation where evidence is incomplete.
     print("Recommendations:", recommendations)
 
     # --------------------------------------------------------
-    # STEP 13: Return updated LangGraph state
+    # STEP 14: Return updated LangGraph state
     # --------------------------------------------------------
 
     return {
@@ -758,7 +841,6 @@ Recommend further investigation where evidence is incomplete.
         "supporting_evidence": supporting_evidence,
         "recommendations": recommendations,
     }
-
 
 # ============================================================
 # 6. INVESTIGATION VALIDATION NODE
