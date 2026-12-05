@@ -7,7 +7,7 @@ from langchain_ollama import ChatOllama
 from ollama import RequestError, ResponseError
 
 
-DEFAULT_OLLAMA_MODEL = "llama3.2"
+DEFAULT_OLLAMA_MODEL = "llama3.2:1b"
 DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
 
 
